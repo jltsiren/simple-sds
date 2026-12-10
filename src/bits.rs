@@ -360,7 +360,7 @@ pub unsafe fn select(n: u64, rank: usize) -> usize {
     // `rank` in `n`. We get the offset by counting the trailing zeros.
     #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
-        let pos = core::arch::x86_64::_pdep_u64(1u64 << rank, n);
+        let pos = unsafe { core::arch::x86_64::_pdep_u64(1u64 << rank, n) };
         pos.trailing_zeros() as usize
     }
 
