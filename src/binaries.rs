@@ -126,12 +126,12 @@ pub fn parse_unsigned(value: &str) -> Result<usize, String> {
 
 /// Returns the peak resident set size (RSS) in bytes.
 ///
-/// This function is only available on Linux and macOS when the `libc` feature is enabled.
+/// This function is only available on Linux and macOS when the `mmap` feature (which uses `libc`) is enabled.
 ///
 /// # Errors
 ///
 /// Returns an error if the `getrusage` system call fails or if there is no implementation for the current OS.
-#[cfg(all(target_os = "linux", feature = "libc"))]
+#[cfg(all(target_os = "linux", feature = "mmap"))]
 pub fn peak_memory_usage() -> Result<usize, String> {
     unsafe {
         let mut rusage: libc::rusage = std::mem::zeroed();
@@ -145,12 +145,12 @@ pub fn peak_memory_usage() -> Result<usize, String> {
 
 /// Returns the peak resident set size (RSS) in bytes.
 ///
-/// This function is only available on Linux and macOS when the `libc` feature is enabled.
+/// This function is only available on Linux and macOS when the `mmap` feature (which uses `libc`) is enabled.
 ///
 /// # Errors
 ///
 /// Returns an error if the `getrusage` system call fails or if there is no implementation for the current OS.
-#[cfg(all(target_os = "macos", feature = "libc"))]
+#[cfg(all(target_os = "macos", feature = "mmap"))]
 pub fn peak_memory_usage() -> Result<usize, String> {
     unsafe {
         let mut rusage: libc::rusage = std::mem::zeroed();
@@ -164,12 +164,12 @@ pub fn peak_memory_usage() -> Result<usize, String> {
 
 /// Returns the peak resident set size (RSS) in bytes.
 ///
-/// This function is only available on Linux and macOS when the `libc` feature is enabled.
+/// This function is only available on Linux and macOS when the `mmap` feature (which uses `libc`) is enabled.
 ///
 /// # Errors
 ///
 /// Returns an error if the `getrusage` system call fails or if there is no implementation for the current OS.
-#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "libc")))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "mmap")))]
 pub fn peak_memory_usage() -> Result<usize, String> {
     Err(String::from("No peak_memory_usage implementation for this OS"))
 }

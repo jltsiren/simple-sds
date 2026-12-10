@@ -1,5 +1,12 @@
 # Simple-SDS releases
 
+## Current version
+
+* Windows support:
+  * Simple-SDS now supports Windows.
+  * Memory-mapped structures are enabled with feature `mmap`. Feature `libc` is now a deprecated alias for it.
+  * `libc` is only a dependency on Unix-like systems.
+
 ## Simple-SDS 0.5.0 (2026-11-21)
 
 * Minor changes:

@@ -2,7 +2,7 @@ use super::*;
 
 use crate::ops::{Vector, Resize, Pack, Access, Push, Pop};
 use crate::serialize::Serialize;
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 use crate::serialize::MappingMode;
 use crate::{serialize, internal};
 
@@ -11,7 +11,7 @@ use std::fs;
 
 //-----------------------------------------------------------------------------
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 fn random_int_vector(n: usize, width: usize) -> IntVector {
     let values = internal::random_vector(n, width);
     let mut result = IntVector::new(width).unwrap();
@@ -326,7 +326,7 @@ fn large_writer() {
 
 //-----------------------------------------------------------------------------
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 fn check_mapper(mapper: &IntVectorMapper, truth: &IntVector) {
     assert!(!mapper.is_mutable(), "Read-only mapper is mutable");
     assert_eq!(mapper.len(), truth.len(), "Invalid mapper length");
@@ -346,7 +346,7 @@ fn check_mapper(mapper: &IntVectorMapper, truth: &IntVector) {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[test]
 fn empty_mapper() {
     let filename = serialize::temp_file_name("empty-int-vector-mapper");
@@ -361,7 +361,7 @@ fn empty_mapper() {
     fs::remove_file(&filename).unwrap();
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[test]
 fn non_empty_mapper() {
     let filename = serialize::temp_file_name("non-empty-int-vector-mapper");
@@ -376,7 +376,7 @@ fn non_empty_mapper() {
     fs::remove_file(&filename).unwrap();
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[test]
 fn mapper_offset() {
     let filename = serialize::temp_file_name("int-vector-mapper-offset");
@@ -397,7 +397,7 @@ fn mapper_offset() {
     fs::remove_file(&filename).unwrap();
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[test]
 #[ignore]
 fn large_mapper() {

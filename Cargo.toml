@@ -8,14 +8,20 @@ readme = "README.md"
 repository = "https://github.com/jltsiren/simple-sds"
 
 [features]
-default = ["libc"]
-benchmark = ["getopts", "libc", "rand", "rand_distr"]
+default = ["mmap"]
+# Memory-mapped structures. Uses `libc` on Unix-like systems and `kernel32` directly on Windows.
+mmap = ["dep:libc"]
+# Deprecated alias for `mmap`.
+libc = ["mmap"]
+benchmark = ["getopts", "mmap", "rand", "rand_distr"]
 
 [dependencies]
 getopts = { version = "0.2", optional = true }
-libc = { version = "0.2", optional = true }
 rand = { version = "0.9", optional = true }
 rand_distr = { version = "0.5", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 rand = "0.9"

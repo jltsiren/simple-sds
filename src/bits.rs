@@ -360,7 +360,7 @@ pub unsafe fn select(n: u64, rank: usize) -> usize {
     // `rank` in `n`. We get the offset by counting the trailing zeros.
     #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
-        let pos = core::arch::x86_64::_pdep_u64(1u64 << rank, n);
+        let pos = unsafe { core::arch::x86_64::_pdep_u64(1u64 << rank, n) };
         pos.trailing_zeros() as usize
     }
 
@@ -769,7 +769,7 @@ mod tests {
         assert_eq!(mem::align_of_val(&1u64), 8, "Things may not work if the minimum alignment of u64 is not 8 bytes");
         assert!(cfg!(target_endian = "little"), "Things may not work on a big-endian system");
         assert!(cfg!(any(target_arch = "x86_64", target_arch = "aarch64")), "Target architecture should be x86_64 or aarch64");
-        assert!(cfg!(unix), "Memory mapping requires Unix-like OS");
+        assert!(cfg!(any(unix, windows)), "Memory mapping requires a Unix-like OS or Windows");
 
         #[cfg(target_arch = "x86_64")]
         {
