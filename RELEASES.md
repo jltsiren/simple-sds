@@ -1,6 +1,6 @@
 # Simple-SDS releases
 
-## Current version
+## Simple-SDS 0.5.1 (2026-12-09)
 
 * Windows support:
   * Simple-SDS now supports Windows.
