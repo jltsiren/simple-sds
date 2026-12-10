@@ -61,18 +61,16 @@ use crate::bits;
 
 use std::fmt::Debug;
 use std::fs::OpenOptions;
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Write};
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 use std::ops::{Deref, Index};
-#[cfg(feature = "libc")]
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, io, mem, process, slice, str};
-#[cfg(feature = "libc")]
-use std::{marker, ptr};
+#[cfg(feature = "mmap")]
+use std::marker;
 
 #[cfg(test)]
 mod tests;
@@ -587,7 +585,7 @@ pub trait SerializeVersion: Serialize {
 //-----------------------------------------------------------------------------
 
 /// Modes of memory mapping a file.
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MappingMode {
     /// The file is read-only.
@@ -600,6 +598,7 @@ pub enum MappingMode {
 ///
 /// This interface is highly unsafe.
 /// The file remains open until the `MemoryMap` is dropped.
+/// On Windows, the file cannot be deleted or truncated while it is mapped.
 /// Memory-mapped structures should implement the [`MemoryMapped`] trait.
 ///
 /// # Examples
@@ -626,7 +625,7 @@ pub enum MappingMode {
 /// drop(map);
 /// fs::remove_file(&filename).unwrap();
 /// ```
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[derive(Debug)]
 pub struct MemoryMap {
     _file: File, // The compiler might otherwise get overzealous and complain that we don't touch the file.
@@ -637,7 +636,7 @@ pub struct MemoryMap {
 }
 
 // TODO: implement madvise()?
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl MemoryMap {
     /// Returns a memory map for the specified file in the given mode.
     ///
@@ -652,7 +651,7 @@ impl MemoryMap {
     ///
     /// * File `filename` does not exist.
     /// * The file cannot be opened for writing with mode `MappingMode::Mutable`.
-    /// * The size of the file is not a multiple of 8 bytes.
+    /// * The file is empty or its size is not a multiple of 8 bytes.
     /// * Memory mapping the file fails.
     pub fn new<P: AsRef<Path>>(filename: P, mode: MappingMode) -> io::Result<MemoryMap> {
         let write = match mode {
@@ -664,18 +663,15 @@ impl MemoryMap {
 
         let metadata = file.metadata()?;
         let len = metadata.len() as usize;
+        if len == 0 {
+            // Both `mmap()` and `CreateFileMappingW()` would fail, but with different errors.
+            return Err(Error::other("Cannot memory map an empty file"));
+        }
         if len != bits::round_up_to_word_bytes(len) {
             return Err(Error::other("File size must be a multiple of 8 bytes"));
         }
 
-        let prot = match mode {
-            MappingMode::ReadOnly => libc::PROT_READ,
-            MappingMode::Mutable => libc::PROT_READ | libc::PROT_WRITE,
-        };
-        let ptr = unsafe { libc::mmap(ptr::null_mut(), len, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
-        if ptr.is_null() || ptr == libc::MAP_FAILED {
-            return Err(Error::other("Memory mapping failed"));
-        }
+        let ptr = os::map(&file, len, mode)?;
 
         let mut buf = PathBuf::new();
         buf.push(&filename);
@@ -721,20 +717,119 @@ impl MemoryMap {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl AsRef<[u64]> for MemoryMap {
     fn as_ref(&self) -> &[u64] {
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl Drop for MemoryMap {
     fn drop(&mut self) {
         unsafe {
-            let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), bits::words_to_bytes(self.len));
+            os::unmap(self.ptr.cast::<u8>(), bits::words_to_bytes(self.len));
         }
     }
+}
+
+// Platform-specific memory mapping. Both implementations map the entire file so that
+// changes made through a mutable mapping are written back to the file.
+
+#[cfg(all(feature = "mmap", unix))]
+mod os {
+    use super::MappingMode;
+
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::ptr;
+
+    // Maps the first `len > 0` bytes of the file into memory.
+    pub fn map(file: &File, len: usize, mode: MappingMode) -> io::Result<*mut u8> {
+        let prot = match mode {
+            MappingMode::ReadOnly => libc::PROT_READ,
+            MappingMode::Mutable => libc::PROT_READ | libc::PROT_WRITE,
+        };
+        let ptr = unsafe { libc::mmap(ptr::null_mut(), len, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        if ptr.is_null() || ptr == libc::MAP_FAILED {
+            return Err(super::mapping_error());
+        }
+        Ok(ptr.cast::<u8>())
+    }
+
+    // Unmaps a region of `len` bytes returned by `map`.
+    pub unsafe fn unmap(ptr: *mut u8, len: usize) {
+        unsafe {
+            let _ = libc::munmap(ptr.cast::<libc::c_void>(), len);
+        }
+    }
+}
+
+#[cfg(all(feature = "mmap", windows))]
+mod os {
+    use super::MappingMode;
+
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr;
+
+    // Declarations from the Windows API (memoryapi.h and handleapi.h).
+    // Linking to kernel32 directly avoids a dependency on the `windows-sys` crate.
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_MAP_WRITE: u32 = 0x02; // A read/write view.
+    const FILE_MAP_READ: u32 = 0x04;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            file: *mut c_void, attributes: *const c_void, protect: u32,
+            max_size_high: u32, max_size_low: u32, name: *const u16
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            mapping: *mut c_void, desired_access: u32,
+            offset_high: u32, offset_low: u32, bytes: usize
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(base: *const c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    // Maps the first `len > 0` bytes of the file into memory.
+    pub fn map(file: &File, len: usize, mode: MappingMode) -> io::Result<*mut u8> {
+        let (protect, access) = match mode {
+            MappingMode::ReadOnly => (PAGE_READONLY, FILE_MAP_READ),
+            MappingMode::Mutable => (PAGE_READWRITE, FILE_MAP_WRITE),
+        };
+        unsafe {
+            // Maximum size 0 means the current size of the file.
+            let mapping = CreateFileMappingW(file.as_raw_handle(), ptr::null(), protect, 0, 0, ptr::null());
+            if mapping.is_null() {
+                return Err(super::mapping_error());
+            }
+            let ptr = MapViewOfFile(mapping, access, 0, 0, len);
+            let result = if ptr.is_null() { Err(super::mapping_error()) } else { Ok(ptr.cast::<u8>()) };
+            // The view keeps the file mapping object alive until it is unmapped.
+            CloseHandle(mapping);
+            result
+        }
+    }
+
+    // Unmaps a region returned by `map`.
+    pub unsafe fn unmap(ptr: *mut u8, _len: usize) {
+        unsafe {
+            let _ = UnmapViewOfFile(ptr.cast::<c_void>());
+        }
+    }
+}
+
+// Wraps the last OS error, which must be read before any other system call.
+#[cfg(feature = "mmap")]
+fn mapping_error() -> Error {
+    let err = Error::last_os_error();
+    Error::new(err.kind(), format!("Memory mapping failed: {}", err))
 }
 
 //-----------------------------------------------------------------------------
@@ -800,7 +895,7 @@ impl Drop for MemoryMap {
 ///
 /// fs::remove_file(&filename).unwrap();
 /// ```
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 pub trait MemoryMapped<'a>: Sized {
     /// Returns an immutable memory-mapped structure corresponding to an interval in the file.
     ///
@@ -849,14 +944,14 @@ pub trait MemoryMapped<'a>: Sized {
 ///
 /// fs::remove_file(&filename).unwrap();
 /// ```
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[derive(PartialEq, Eq, Debug)]
 pub struct MappedSlice<'a, T: Serializable> {
     data: &'a [T],
     offset: usize,
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: Serializable> MappedSlice<'a, T> {
     /// Returns the length of the slice.
     pub fn len(&self) -> usize {
@@ -869,14 +964,14 @@ impl<'a, T: Serializable> MappedSlice<'a, T> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: Serializable> AsRef<[T]> for MappedSlice<'a, T> {
     fn as_ref(&self) -> &[T] {
         self.data
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: Serializable> Deref for MappedSlice<'a, T> {
     type Target = [T];
 
@@ -885,7 +980,7 @@ impl<'a, T: Serializable> Deref for MappedSlice<'a, T> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: Serializable> Index<usize> for MappedSlice<'a, T> {
     type Output = T;
 
@@ -894,7 +989,7 @@ impl<'a, T: Serializable> Index<usize> for MappedSlice<'a, T> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: Serializable> MemoryMapped<'a> for MappedSlice<'a, T> {
     fn new(map: &'a MemoryMap, offset: usize) -> io::Result<Self> {
         const { let _ = T::SIZE_IS_VALID; };
@@ -953,14 +1048,14 @@ impl<'a, T: Serializable> MemoryMapped<'a> for MappedSlice<'a, T> {
 ///
 /// fs::remove_file(&filename).unwrap();
 /// ```
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[derive(PartialEq, Eq, Debug)]
 pub struct MappedBytes<'a> {
     data: &'a [u8],
     offset: usize,
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> MappedBytes<'a> {
     /// Returns the length of the slice.
     pub fn len(&self) -> usize {
@@ -973,14 +1068,14 @@ impl<'a> MappedBytes<'a> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> AsRef<[u8]> for MappedBytes<'a> {
     fn as_ref(&self) -> &[u8] {
         self.data
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> Deref for MappedBytes<'a> {
     type Target = [u8];
 
@@ -989,7 +1084,7 @@ impl<'a> Deref for MappedBytes<'a> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> Index<usize> for MappedBytes<'a> {
     type Output = u8;
 
@@ -998,7 +1093,7 @@ impl<'a> Index<usize> for MappedBytes<'a> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> MemoryMapped<'a> for MappedBytes<'a> {
     fn new(map: &'a MemoryMap, offset: usize) -> io::Result<Self> {
         if offset >= map.len() {
@@ -1050,14 +1145,14 @@ impl<'a> MemoryMapped<'a> for MappedBytes<'a> {
 ///
 /// fs::remove_file(&filename).unwrap();
 /// ```
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[derive(PartialEq, Eq, Debug)]
 pub struct MappedStr<'a> {
     data: &'a str,
     offset: usize,
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> MappedStr<'a> {
     /// Returns the length of the slice in bytes.
     pub fn len(&self) -> usize {
@@ -1070,14 +1165,14 @@ impl<'a> MappedStr<'a> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> AsRef<str> for MappedStr<'a> {
     fn as_ref(&self) -> &str {
         self.data
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> Deref for MappedStr<'a> {
     type Target = str;
 
@@ -1085,7 +1180,7 @@ impl<'a> Deref for MappedStr<'a> {
         self.data
     }
 }
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a> MemoryMapped<'a> for MappedStr<'a> {
     fn new(map: &'a MemoryMap, offset: usize) -> io::Result<Self> {
         if offset >= map.len() {
@@ -1137,7 +1232,7 @@ impl<'a> MemoryMapped<'a> for MappedStr<'a> {
 ///
 /// fs::remove_file(&filename).unwrap();
 /// ```
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 #[derive(PartialEq, Eq, Debug)]
 pub struct MappedOption<'a, T: MemoryMapped<'a>> {
     data: Option<T>,
@@ -1146,7 +1241,7 @@ pub struct MappedOption<'a, T: MemoryMapped<'a>> {
     _marker: marker::PhantomData<&'a ()>,
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: MemoryMapped<'a>> MappedOption<'a, T> {
     /// Returns `true` if the option is a [`Some`] value.
     pub fn is_some(&self) -> bool {
@@ -1179,7 +1274,7 @@ impl<'a, T: MemoryMapped<'a>> MappedOption<'a, T> {
     }
 }
 
-#[cfg(feature = "libc")]
+#[cfg(feature = "mmap")]
 impl<'a, T: MemoryMapped<'a>> MemoryMapped<'a> for MappedOption<'a, T> {
     fn new(map: &'a MemoryMap, offset: usize) -> io::Result<Self> {
         if offset >= map.len() {

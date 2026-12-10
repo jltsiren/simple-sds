@@ -8,10 +8,15 @@
 //! * This crate is designed for the x86_64 architecture with the BMI2 instruction set (Intel Haswell / AMD Excavator or later).
 //!   Some operations may be slow without the POPCNT, LZCNT, TZCNT, and PDEP instructions.
 //! * 64-bit ARM is also supported.
-//! * Unix-like operating system is required for `mmap()`, which is enabled with feature `libc`.
+//! * Memory-mapped structures are enabled with feature `mmap` (on by default; `libc` is a deprecated alias).
+//!   They are supported on Unix-like systems and Windows.
+//!   Build with `default-features = false` to leave them out.
 //! * Things may not work if the system is not little-endian or if `usize` is not 64-bit.
 
 #![allow(clippy::uninlined_format_args)]
+
+#[cfg(all(feature = "mmap", not(any(unix, windows))))]
+compile_error!("Feature `mmap` requires a Unix-like OS or Windows; build simple-sds with `default-features = false`");
 
 pub mod binaries;
 pub mod bit_vector;
